@@ -19,6 +19,9 @@ How each decision came about is in this file's Git history, in Vibe Together's f
   It replaces one bot per agent, and group chats being Vibe Together's job: "these decisions are outdated. i don't care much about VT anymore."
 - Everything happens in topics, one per agent, the lead included, created by messagent and named after the agent, Luis (2026-11-24): "yes this makes sense".
   A message outside the topics reaches no agent: the bot answers with the topics there are.
+- No list of the agents it serves: it serves every agent whose IO is in its directory, and an agent's topic is created with the first item it writes for `telegram:<person>`, so writing is the declaration, Luis (2026-11-28).
+  A list in dothome needed a switch for each agent ("maybe this shouldn't be declared in dothome"), and declaring it in the standing agents' files would tie it to daemons ("i wouldn't couple messagent to daemons").
+  To the discovery through the outbox, with every agent's IO in its sandbox and any agent able to open a topic: "sounds sensible. do it".
 - It is anyone's to run for anyone; an allowlist is a deployment's own, Luis's decision (2026-11-16).
 - The UI is the messenger: no UI of our own.
 - It embraces how people already use each messenger, and is agnostic to which one:

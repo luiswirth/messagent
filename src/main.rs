@@ -12,16 +12,14 @@ use clap::Parser;
 /// Links agents' IO, MindIO's inbox and outbox, to one Telegram bot, each agent in a topic of its own in each
 /// person's chat with the bot: what a person writes in an agent's topic is delivered into its inbox
 /// as from `telegram:<name>`, and what the agent writes into its outbox for `telegram:<name>`
-/// reaches its topic in that person's chat.
+/// reaches its topic in that person's chat. It serves every agent whose IO is in the directory,
+/// and an agent's topic is created with the first item it writes for that person.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
   /// A file holding the bot's token, from BotFather.
   #[arg(long, value_name = "FILE")]
   bot_token: PathBuf,
-  /// An agent the bot serves, by its name, which its topic takes; repeated for several.
-  #[arg(long, value_name = "NAME", required = true)]
-  agent: Vec<String>,
   /// The directory of the agents' IO, each `<dir>/<agent>`; by default `~/.agents/mindio`.
   #[arg(long, value_name = "DIR")]
   agents: Option<PathBuf>,
@@ -66,29 +64,9 @@ async fn main() -> Result<()> {
       PathBuf::from(home).join(".agents/mindio")
     }
   };
-  let mut agents = Vec::new();
-  for name in cli.agent {
-    let valid = !name.is_empty()
-      && name.len() <= 128
-      && name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !valid {
-      return Err(anyhow!(
-        "an agent's name is letters, digits, `-` and `_`, not `{name}`"
-      ));
-    }
-    if agents.iter().any(|a: &channel::Agent| a.name == name) {
-      return Err(anyhow!("the agent `{name}` is given twice"));
-    }
-    agents.push(channel::Agent {
-      io: mindio::MindIo::new(dir.join(&name)),
-      name,
-    });
-  }
   channel::serve(channel::Settings {
     bot: telegram::Bot::new(&cli.telegram_api, token.trim()),
-    agents,
+    dir,
     people,
     state: cli.state,
   })

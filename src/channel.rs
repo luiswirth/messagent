@@ -1,11 +1,12 @@
-//! messagent's Telegram channel: one bot for several agents, each in a topic of its own in each
-//! person's private chat with the bot, and linked to the agent's inbox and outbox, its MindIO,
-//! like a subscriber. What a person writes in an agent's topic is delivered into that agent's
-//! inbox, as an event; what the agent writes into its outbox for `telegram:<name>` goes to its topic
-//! in that person's chat.
+//! messagent's Telegram channel: one bot for the agents whose IO, their MindIO, is in one
+//! directory, each in a topic of its own in each person's private chat with the bot, and linked to
+//! the agent's inbox and outbox like a subscriber. What a person writes in an agent's topic is
+//! delivered into that agent's inbox, as an event; what the agent writes into its outbox for
+//! `telegram:<name>` goes to its topic in that person's chat. An agent's topic is created with the
+//! first item it writes for that person, so no list of agents is kept: writing is the declaration.
 //!
-//! It fetches Telegram's updates by long polling, so it listens on nothing, and watches each
-//! outbox's and inbox's `new/` by filesystem notifications. Its state directory holds the offset
+//! It fetches Telegram's updates by long polling, so it listens on nothing, and watches the
+//! directory, and each agent's outbox's and inbox's `new/`, by filesystem notifications. Its state directory holds the offset
 //! of the updates, per bot (`offset-<bot id>`), each agent's topic in each chat
 //! (`topics.json`, by `<chat>/<agent>`), and the inbox items not yet taken in, each with its
 //! message, to mark it 👀 once the agent takes it (`unseen.json`, by `<agent>/<item>`).
@@ -42,16 +43,24 @@ const MAX_PIECES: usize = 20;
 /// The longest piece of markdown, leaving room for its tags as HTML.
 const PIECE: usize = 3000;
 
-/// An agent the bot serves: its name, which is its topic's, and its IO.
-pub struct Agent {
-  pub name: String,
-  pub io: MindIo,
+/// How often the directory of the agents' IO is read again, for an agent whose IO was completed
+/// after its folder appeared.
+const RESCAN: Duration = Duration::from_secs(60);
+
+/// Whether a folder's name is an agent's, which its topic takes.
+fn is_agent(name: &str) -> bool {
+  !name.is_empty()
+    && name.len() <= 128
+    && name
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// What the channel runs with.
 pub struct Settings {
   pub bot: Bot,
-  pub agents: Vec<Agent>,
+  /// The directory of the agents' IO, each `<dir>/<agent>`.
+  pub dir: PathBuf,
   /// The people who may write to the bot, by Telegram id, each with their name.
   pub people: Vec<(i64, String)>,
   pub state: PathBuf,
@@ -59,7 +68,9 @@ pub struct Settings {
 
 struct Channel {
   bot: Bot,
-  agents: Vec<Agent>,
+  dir: PathBuf,
+  /// The agents whose outbox and inbox are watched, with their watchers.
+  watched: Mutex<BTreeMap<String, Vec<notify::RecommendedWatcher>>>,
   people: Vec<(i64, String)>,
   state: PathBuf,
   /// Each agent's topic in each chat, by `<chat>/<agent>`.
@@ -93,6 +104,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Channel {
+  fn io(&self, agent: &str) -> MindIo {
+    MindIo::new(self.dir.join(agent))
+  }
+
   fn name_of(&self, user: i64) -> Option<&str> {
     self
       .people
@@ -119,26 +134,27 @@ impl Channel {
   }
 
   /// The agent whose topic in `chat` is `topic`.
-  fn agent_of(&self, chat: i64, topic: Option<i64>) -> Option<usize> {
+  fn agent_of(&self, chat: i64, topic: Option<i64>) -> Option<String> {
     let topic = topic?;
+    let prefix = format!("{chat}/");
     let topics = self.topics.lock().expect("no holder panics");
-    self
-      .agents
+    topics
       .iter()
-      .position(|a| topics.get(&format!("{chat}/{}", a.name)) == Some(&topic))
+      .find(|(key, t)| **t == topic && key.starts_with(&prefix))
+      .map(|(key, _)| key[prefix.len()..].to_string())
   }
 
   /// The agent's topic in `chat`, created where it has none yet.
-  async fn topic(&self, chat: i64, agent: usize) -> Result<i64> {
-    let key = format!("{chat}/{}", self.agents[agent].name);
+  async fn topic(&self, chat: i64, agent: &str) -> Result<i64> {
+    let key = format!("{chat}/{agent}");
     if let Some(topic) = self.topics.lock().expect("no holder panics").get(&key) {
       return Ok(*topic);
     }
     let topic = self
       .bot
-      .create_topic(chat, &self.agents[agent].name)
+      .create_topic(chat, agent)
       .await
-      .with_context(|| format!("can't create the topic {}", self.agents[agent].name))?;
+      .with_context(|| format!("can't create the topic {agent}"))?;
     let mut topics = self.topics.lock().expect("no holder panics");
     topics.insert(key, topic);
     self.save("topics.json", &*topics);
@@ -146,15 +162,20 @@ impl Channel {
   }
 
   /// Forgets the agent's topic in `chat`, once it is gone, so that the next message creates it anew.
-  fn forget_topic(&self, chat: i64, agent: usize) {
+  fn forget_topic(&self, chat: i64, agent: &str) {
     let mut topics = self.topics.lock().expect("no holder panics");
-    topics.remove(&format!("{chat}/{}", self.agents[agent].name));
+    topics.remove(&format!("{chat}/{agent}"));
     self.save("topics.json", &*topics);
   }
 
-  /// The agents' names, as a person reads them.
-  fn names(&self) -> String {
-    let names: Vec<&str> = self.agents.iter().map(|a| a.name.as_str()).collect();
+  /// The names of the agents with a topic in `chat`, as a person reads them.
+  fn names(&self, chat: i64) -> String {
+    let prefix = format!("{chat}/");
+    let topics = self.topics.lock().expect("no holder panics");
+    let names: Vec<&str> = topics
+      .keys()
+      .filter_map(|key| key.strip_prefix(&prefix))
+      .collect();
     names.join(", ")
   }
 
@@ -165,8 +186,8 @@ impl Channel {
   }
 
   /// Tells an agent something of messagent's own, through its inbox, as an event.
-  fn notice(&self, agent: usize, text: &str) {
-    let delivered = self.agents[agent].io.deliver(
+  fn notice(&self, agent: &str, text: &str) {
+    let delivered = self.io(agent).deliver(
       format!("messagent: {text}\n").as_bytes(),
       SELF,
       "txt",
@@ -201,19 +222,15 @@ impl Channel {
         .text
         .as_deref()
         .is_some_and(|t| t.split_whitespace().next() == Some("/start"));
-    if start {
-      // Each agent's topic, created where it is missing, such as on the first start.
-      for agent in 0..self.agents.len() {
-        if let Err(e) = self.topic(chat, agent).await {
-          eprintln!("messagent: {e:#}");
-        }
-      }
-    }
     let Some(agent) = self.agent_of(chat, message.message_thread_id) else {
-      let text = format!(
-        "Each agent has a topic of its own here: {}. What you write in one reaches that agent.",
-        self.names()
-      );
+      let names = self.names(chat);
+      let text = if names.is_empty() {
+        "Each agent gets a topic of its own here with the first message it writes you. What you write in one reaches that agent.".to_string()
+      } else {
+        format!(
+          "Each agent has a topic of its own here: {names}. What you write in one reaches that agent; an agent without one gets it with the first message it writes you."
+        )
+      };
       return self.tell(here, &text).await;
     };
     if start {
@@ -224,7 +241,7 @@ impl Channel {
         )
         .await;
     }
-    if let Err(e) = self.carry(agent, message, from, &name, edited).await {
+    if let Err(e) = self.carry(&agent, message, from, &name, edited).await {
       eprintln!("messagent: a message didn't reach the inbox: {e:#}");
       self
         .tell(here, &format!("That didn't reach the agent: {e}"))
@@ -236,13 +253,13 @@ impl Channel {
   /// text that says where it is from, what it replies to, and where an answer goes.
   async fn carry(
     &self,
-    agent: usize,
+    agent: &str,
     message: &Message,
     from: &User,
     name: &str,
     edited: bool,
   ) -> Result<()> {
-    let io = &self.agents[agent].io;
+    let io = &self.io(agent);
     let who = format!("{CHANNEL}:{name}");
     let mut header = format!("Telegram message from {who}");
     if let Some(username) = &from.username {
@@ -287,7 +304,7 @@ impl Channel {
     let mut unseen = self.unseen.lock().expect("no holder panics");
     for file in delivered {
       unseen.insert(
-        format!("{}/{file}", self.agents[agent].name),
+        format!("{agent}/{file}"),
         (message.chat.id, message.message_id),
       );
     }
@@ -295,14 +312,11 @@ impl Channel {
     Ok(())
   }
 
-  /// Whether an item, by `<agent>/<item>`, is still in its inbox's `new/`; one of an agent no
-  /// longer served counts as taken.
+  /// Whether an item, by `<agent>/<item>`, is still in its inbox's `new/`; one of an agent gone
+  /// counts as taken.
   fn is_new(&self, key: &str) -> bool {
     key.split_once('/').is_some_and(|(name, file)| {
-      self
-        .agents
-        .iter()
-        .any(|a| a.name == name && a.io.inbox().new_dir().join(file).exists())
+      is_agent(name) && self.io(name).inbox().new_dir().join(file).exists()
     })
   }
 
@@ -336,13 +350,9 @@ impl Channel {
   }
 
   /// Sends every item of an agent's outbox for this channel to its person, in the agent's topic.
-  async fn send_all(&self, agent: usize) {
+  async fn send_all(&self, agent: &str) {
     let prefix = format!("{CHANNEL}:");
-    let items = match self.agents[agent]
-      .io
-      .outbox()
-      .take(|who| who.starts_with(&prefix))
-    {
+    let items = match self.io(agent).outbox().take(|who| who.starts_with(&prefix)) {
       Ok(items) => items,
       Err(e) => return eprintln!("messagent: can't take from the outbox: {e}"),
     };
@@ -364,7 +374,7 @@ impl Channel {
   /// Sends one outbox item by its type: markdown and text as text, a JPEG as a photo, `json` as
   /// Telegram's own `sendMessage`, and anything else as a file. A topic found gone is created anew,
   /// once.
-  async fn send(&self, agent: usize, item: &Outgoing) -> Result<()> {
+  async fn send(&self, agent: &str, item: &Outgoing) -> Result<()> {
     let name = &item.recipient[CHANNEL.len() + 1..];
     let chat = self
       .chat_of(name)
@@ -598,13 +608,56 @@ fn file_name(path: &Path) -> String {
     .unwrap_or_default()
 }
 
+impl Channel {
+  /// Watches the outbox and inbox of each agent in the directory not watched yet, whose IO is
+  /// complete.
+  fn scan(self: &Arc<Self>) {
+    let entries = match fs::read_dir(&self.dir) {
+      Ok(entries) => entries,
+      Err(e) => return eprintln!("messagent: can't read {}: {e}", self.dir.display()),
+    };
+    for entry in entries.flatten() {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      if !is_agent(&name)
+        || self
+          .watched
+          .lock()
+          .expect("no holder panics")
+          .contains_key(&name)
+      {
+        continue;
+      }
+      let io = self.io(&name);
+      let (outbox, inbox) = (io.outbox().new_dir(), io.inbox().new_dir());
+      if !outbox.is_dir() || !inbox.is_dir() {
+        continue;
+      }
+      let (sender, agent) = (self.clone(), name.clone());
+      let sending = on_change(&outbox, move || {
+        let (sender, agent) = (sender.clone(), agent.clone());
+        async move { sender.send_all(&agent).await }
+      });
+      let seer = self.clone();
+      let seeing = on_change(&inbox, move || {
+        let seer = seer.clone();
+        async move { seer.seen().await }
+      });
+      match (sending, seeing) {
+        (Ok(sending), Ok(seeing)) => {
+          let mut watched = self.watched.lock().expect("no holder panics");
+          watched.insert(name, vec![sending, seeing]);
+        }
+        (Err(e), _) | (_, Err(e)) => eprintln!("messagent: can't watch {name}'s IO: {e:#}"),
+      }
+    }
+  }
+}
+
 /// Runs the channel for good.
 pub async fn serve(settings: Settings) -> Result<()> {
   fs::create_dir_all(&settings.state)?;
   fs::set_permissions(&settings.state, fs::Permissions::from_mode(0o700))?;
-  for agent in &settings.agents {
-    agent.io.create()?;
-  }
+  fs::create_dir_all(&settings.dir)?;
   let topics = read_state(&settings.state.join("topics.json"))?;
   let mut unseen: BTreeMap<String, (i64, i64)> = read_state(&settings.state.join("unseen.json"))?;
   // An item kept before the agents had topics names no agent: it is let go.
@@ -612,44 +665,33 @@ pub async fn serve(settings: Settings) -> Result<()> {
   let me = settings.bot.me().await.context("the bot's token")?;
   let channel = Arc::new(Channel {
     bot: settings.bot,
-    agents: settings.agents,
+    dir: settings.dir,
+    watched: Mutex::new(BTreeMap::new()),
     people: settings.people,
     state: settings.state,
     topics: Mutex::new(topics),
     unseen: Mutex::new(unseen),
   });
   eprintln!(
-    "messagent: serving {} as @{}",
-    channel.names(),
+    "messagent: serving the agents in {} as @{}",
+    channel.dir.display(),
     me.username.as_deref().unwrap_or("?")
   );
-  // Each agent's topic in each person's chat, created where it is missing.
-  for (chat, _) in &channel.people {
-    for agent in 0..channel.agents.len() {
-      if let Err(e) = channel.topic(*chat, agent).await {
-        eprintln!("messagent: {e:#}");
-      }
+  // A new agent's folder is scanned once it appears, and every agent again now and then, for one
+  // whose IO was completed after its folder appeared.
+  let scanner = channel.clone();
+  let _watcher = on_change(&channel.dir, move || {
+    let scanner = scanner.clone();
+    async move { scanner.scan() }
+  })?;
+  let scanner = channel.clone();
+  tokio::spawn(async move {
+    let mut every = tokio::time::interval(RESCAN);
+    loop {
+      every.tick().await;
+      scanner.scan();
     }
-  }
-  let mut watchers = Vec::new();
-  for agent in 0..channel.agents.len() {
-    let sender = channel.clone();
-    watchers.push(on_change(
-      &channel.agents[agent].io.outbox().new_dir(),
-      move || {
-        let sender = sender.clone();
-        async move { sender.send_all(agent).await }
-      },
-    )?);
-    let seer = channel.clone();
-    watchers.push(on_change(
-      &channel.agents[agent].io.inbox().new_dir(),
-      move || {
-        let seer = seer.clone();
-        async move { seer.seen().await }
-      },
-    )?);
-  }
+  });
 
   // Telegram numbers the updates of each bot apart, so the offset is the bot's own.
   let offset_file = channel.state.join(format!("offset-{}", me.id));

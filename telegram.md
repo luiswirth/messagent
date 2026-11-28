@@ -1,6 +1,7 @@
 # Telegram
 
 messagent links agents' IO, their inboxes and outboxes, to one Telegram bot, each agent in a topic of its own, named after it, in each person's private chat with the bot.
+An agent's topic is created with the first item it writes for that person, so no agent needs to be declared.
 The bot needs Threaded Mode, which its owner turns on in BotFather's mini app.
 MindIO, the agent's IO and its file convention: `https://github.com/luiswirth/mindio/blob/main/AGENTS.md`.
 

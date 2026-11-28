@@ -1,5 +1,6 @@
 //! The channel end to end: messagent's binary between a fake Telegram and two agents' IO, their
-//! inboxes and outboxes, in a scratch directory, each agent in a topic of its own.
+//! inboxes and outboxes, in a scratch directory, each agent in a topic of its own, created with
+//! its first message.
 
 use std::{
   collections::VecDeque,
@@ -159,6 +160,15 @@ fn write_outbox(outbox: &Path, name: &str, content: &[u8]) {
   fs::remove_file(tmp).unwrap();
 }
 
+/// Makes an agent's IO, its inbox and outbox, as MindIO does.
+fn create_io(root: &Path) {
+  for queue in ["inbox", "outbox"] {
+    for dir in ["tmp", "new", "cur"] {
+      fs::create_dir_all(root.join(queue).join(dir)).unwrap();
+    }
+  }
+}
+
 struct Killed(Child);
 
 impl Drop for Killed {
@@ -172,7 +182,8 @@ async fn carries_both_ways() {
   let dir = std::env::temp_dir().join(format!("messagent-test-{}", std::process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).unwrap();
-  // The agents `lead`, the first topic, 101, and `news`, the second, 102.
+  // The agents `news`, the first to write and so the first topic, 101, and `lead`, the second, 102.
+  // The lead's IO is there from the start, the news agent's comes once messagent runs.
   let (inbox, outbox) = (
     dir.join("mindio/lead/inbox"),
     dir.join("mindio/lead/outbox"),
@@ -194,12 +205,12 @@ async fn carries_both_ways() {
     .with_state(fake.clone());
   tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
+  create_io(&dir.join("mindio/lead"));
   let token = dir.join("bot-token");
   fs::write(&token, "123:abc\n").unwrap();
   let _messagent = Killed(
     Command::new(env!("CARGO_BIN_EXE_messagent"))
       .args(["--bot-token", token.to_str().unwrap()])
-      .args(["--agent", "lead", "--agent", "news"])
       .args(["--agents", dir.join("mindio").to_str().unwrap()])
       .args(["--state", dir.join("state").to_str().unwrap()])
       .args(["--person", "7=luis", "--telegram-api", &telegram])
@@ -207,9 +218,27 @@ async fn carries_both_ways() {
       .unwrap(),
   );
 
-  // Each agent's topic in Luis's chat is created at the start.
-  called(&fake, "createForumTopic", "\"name\":\"lead\"").await;
+  // Before any agent writes, there is no topic.
+  push(&fake, message(8, 7, json!({"text": "/start"})));
+  called(&fake, "sendMessage", "with the first message it writes you").await;
+  // A new agent's IO is found, and its first message creates its topic.
+  let scratch = dir.join("news");
+  create_io(&scratch);
+  fs::rename(&scratch, dir.join("mindio/news")).unwrap();
+  write_outbox(
+    &news_outbox,
+    "20261116T165900.000000Z.telegram%3Aluis.md",
+    b"Hello.",
+  );
   called(&fake, "createForumTopic", "\"name\":\"news\"").await;
+  let sent = called(&fake, "sendMessage", "Hello.").await;
+  assert!(sent.body.contains("\"message_thread_id\":101"), "{sent:?}");
+  write_outbox(
+    &outbox,
+    "20261116T165900.000001Z.telegram%3Aluis.md",
+    b"Tests pass.",
+  );
+  called(&fake, "createForumTopic", "\"name\":\"lead\"").await;
   // A stranger is ignored.
   push(&fake, message(1, 8, json!({"text": "hi"})));
   // A message outside the topics is told where the agents are, and reaches no one.
@@ -226,7 +255,7 @@ async fn carries_both_ways() {
     message(
       10,
       7,
-      json!({"text": "what's new?", "message_thread_id": 102}),
+      json!({"text": "what's new?", "message_thread_id": 101}),
     ),
   );
   until("a news item", || !files(&news_inbox.join("new")).is_empty()).await;
@@ -240,7 +269,7 @@ async fn carries_both_ways() {
     b"Nothing yet.",
   );
   let sent = called(&fake, "sendMessage", "Nothing yet.").await;
-  assert!(sent.body.contains("\"message_thread_id\":102"), "{sent:?}");
+  assert!(sent.body.contains("\"message_thread_id\":101"), "{sent:?}");
   // Luis's message in the lead's topic reaches the lead's inbox as his, with what it replies to,
   // and wakes the agent.
   push(
@@ -248,7 +277,7 @@ async fn carries_both_ways() {
     message(
       2,
       7,
-      json!({"text": "how is it going?", "message_thread_id": 101, "reply_to_message": {
+      json!({"text": "how is it going?", "message_thread_id": 102, "reply_to_message": {
         "message_id": 1, "chat": {"id": 7, "type": "private"}, "text": "Tests pass."}}),
     ),
   );
@@ -284,7 +313,7 @@ async fn carries_both_ways() {
     message(
       3,
       7,
-      json!({"photo": [{"file_id": "p"}], "caption": "look", "message_thread_id": 101}),
+      json!({"photo": [{"file_id": "p"}], "caption": "look", "message_thread_id": 102}),
     ),
   );
   until("two more items", || files(&new).len() == 2).await;
@@ -300,7 +329,7 @@ async fn carries_both_ways() {
     b"**Fine**, thanks.",
   );
   let sent = called(&fake, "sendMessage", "<b>Fine</b>, thanks.").await;
-  assert!(sent.body.contains("\"message_thread_id\":101"), "{sent:?}");
+  assert!(sent.body.contains("\"message_thread_id\":102"), "{sent:?}");
   write_outbox(
     &outbox,
     "20261116T170000.000002Z.telegram%3Aluis.png",
@@ -311,7 +340,7 @@ async fn carries_both_ways() {
     files(&outbox.join("new")).is_empty()
   })
   .await;
-  assert_eq!(files(&outbox.join("cur")).len(), 2);
+  assert_eq!(files(&outbox.join("cur")).len(), 3);
   // An item for someone else stays where it is.
   write_outbox(
     &outbox,
@@ -336,7 +365,7 @@ async fn carries_both_ways() {
       .exists()
   );
   // Luis deleted the lead's topic: the next answer creates it anew and goes there.
-  fake.lock().unwrap().deleted.push(101);
+  fake.lock().unwrap().deleted.push(102);
   write_outbox(
     &outbox,
     "20261116T170000.000005Z.telegram%3Aluis.md",
