@@ -1,5 +1,5 @@
 ---
-description: "Message and call your agent in a messaging app, like a friend: a way for one agent to talk to its person, linked to the agent's inbox and outbox like a subscriber. Use when working on messagent, or on how I reach the lead by Telegram."
+description: "Message and call your agent in a messaging app, like a friend: a way for one agent to talk to its person, linked to the agent's inbox and outbox like a subscriber. Use when working on messagent, or on how I reach my agents by Telegram."
 ---
 
 # messagent
